@@ -15,6 +15,7 @@ export interface DocumentRecord {
   reference_number: string | null
   person_or_organization: string | null
   department: string | null
+  department_id: string | null
   description: string | null
   tags: string | null
   file_name: string

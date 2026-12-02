@@ -42,6 +42,7 @@ pub struct Department {
     pub icon: String,
     pub active: i64,
     pub sort_order: i64,
+    pub logo_data_url: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -105,6 +106,14 @@ pub fn database_connection(app: &AppHandle) -> Result<Connection, String> {
     // Phase 6 moved application database access into Rust. Ensure the audit
     // schema exists even when the SQL plugin has not opened the database yet.
     connection.execute_batch("CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id) ON DELETE SET NULL, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, details TEXT, created_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC); CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action); CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id); CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id); CREATE TABLE IF NOT EXISTS backup_history (id TEXT PRIMARY KEY, file_name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, completed_at TEXT, verified_at TEXT, file_size INTEGER NOT NULL DEFAULT 0, file_hash TEXT, status TEXT NOT NULL, error_message TEXT); CREATE INDEX IF NOT EXISTS idx_backup_history_created_at ON backup_history(created_at DESC); CREATE INDEX IF NOT EXISTS idx_backup_history_status ON backup_history(status); CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, action TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, entity_type TEXT, entity_id TEXT, actor_id TEXT REFERENCES users(id) ON DELETE SET NULL, severity TEXT NOT NULL DEFAULT 'info', created_at TEXT NOT NULL, read_at TEXT); CREATE INDEX IF NOT EXISTS idx_notifications_recent ON notifications(created_at DESC, id DESC); CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(read_at, created_at DESC); CREATE TABLE IF NOT EXISTS user_security_preferences (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, inactivity_timeout_minutes INTEGER NOT NULL DEFAULT 5, updated_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_user_security_preferences_timeout ON user_security_preferences(inactivity_timeout_minutes);").map_err(|error| format!("Unable to initialize audit and backup schemas: {error}"))?;
+    let mut department_ids = Vec::new();
+    if let Ok(mut statement) = connection.prepare("SELECT id FROM departments") {
+        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|error| error.to_string())?;
+        department_ids = rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    }
+    for department_id in department_ids {
+        crate::ensure_department_storage(app, &department_id)?;
+    }
     Ok(connection)
 }
 
@@ -269,8 +278,9 @@ fn department_access(connection: &Connection, user_id: &str, department_id: &str
 pub fn list_departments(app: AppHandle) -> Result<Vec<Department>, String> {
     let connection = database_connection(&app)?;
     let mut statement = connection.prepare("SELECT id, name, description, icon, active, sort_order FROM departments WHERE active = 1 ORDER BY sort_order, name COLLATE NOCASE").map_err(|error| format!("Unable to load departments: {error}"))?;
-    let rows = statement.query_map([], |row| Ok(Department { id: row.get(0)?, name: row.get(1)?, description: row.get(2)?, icon: row.get(3)?, active: row.get(4)?, sort_order: row.get(5)? })).map_err(|error| format!("Unable to load departments: {error}"))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|error| format!("Unable to load departments: {error}"))
+    let rows = statement.query_map([], |row| Ok(Department { id: row.get(0)?, name: row.get(1)?, description: row.get(2)?, icon: row.get(3)?, active: row.get(4)?, sort_order: row.get(5)?, logo_data_url: None })).map_err(|error| format!("Unable to load departments: {error}"))?;
+    let departments = rows.collect::<Result<Vec<_>, _>>().map_err(|error| format!("Unable to load departments: {error}"))?;
+    departments.into_iter().map(|mut department| { department.logo_data_url = crate::department_logo_data_url(&app, &department.id)?; Ok(department) }).collect()
 }
 
 #[tauri::command]

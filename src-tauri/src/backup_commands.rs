@@ -181,7 +181,7 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool, String> {
 
 fn required_schema_check(connection: &Connection) -> Result<(), String> {
     let required = [
-        ("documents", &["id", "title", "document_type", "document_date", "reference_number", "person_or_organization", "department", "description", "tags", "file_name", "stored_file_name", "file_path", "mime_type", "file_size", "file_hash", "ocr_text", "ocr_status", "created_by", "created_at", "updated_at", "status"] as &[&str]),
+        ("documents", &["id", "title", "document_type", "document_date", "reference_number", "person_or_organization", "department", "department_id", "description", "tags", "file_name", "stored_file_name", "file_path", "mime_type", "file_size", "file_hash", "ocr_text", "ocr_status", "created_by", "created_at", "updated_at", "status"] as &[&str]),
         ("roles", &["id", "name", "description"]), ("users", &["id", "username", "display_name", "password_hash", "active", "created_at", "updated_at", "last_login_at"]), ("user_roles", &["user_id", "role_id"]),
         ("audit_logs", &["id", "user_id", "action", "entity_type", "entity_id", "details", "created_at"]), ("backup_history", &["id", "file_name", "created_at", "completed_at", "verified_at", "file_size", "file_hash", "status", "error_message"]),
         ("categories", &["name", "created_at"]), ("tags", &["name", "created_at"]), ("document_favorites", &["user_id", "document_id", "created_at"]),
@@ -609,10 +609,15 @@ mod tests {
         fs::create_dir_all(storage.join("2026/01")).unwrap();
         let file = storage.join("2026/01/DOC-1.pdf");
         fs::write(&file, b"document").unwrap();
+        fs::create_dir_all(storage.join("finance/bills/2026/01")).unwrap();
+        let department_file = storage.join("finance/bills/2026/01/DOC-2.pdf");
+        fs::write(&department_file, b"department document").unwrap();
         let (size, hash) = super::hash_path(&file).unwrap();
+        let (department_size, department_hash) = super::hash_path(&department_file).unwrap();
         let connection = Connection::open_in_memory().unwrap();
         connection.execute("CREATE TABLE documents (id TEXT, file_path TEXT, file_size INTEGER, file_hash TEXT)", []).unwrap();
         connection.execute("INSERT INTO documents VALUES ('DOC-1', ?, ?, ?)", rusqlite::params![file.to_string_lossy(), size as i64, hash]).unwrap();
+        connection.execute("INSERT INTO documents VALUES ('DOC-2', ?, ?, ?)", rusqlite::params![department_file.to_string_lossy(), department_size as i64, department_hash]).unwrap();
         assert!(staged_document_reference_check(&connection, &storage).is_ok());
 
         connection.execute("UPDATE documents SET file_hash = 'wrong'", []).unwrap();

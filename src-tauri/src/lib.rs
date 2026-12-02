@@ -1,9 +1,10 @@
 use serde::Serialize;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -14,11 +15,14 @@ mod document_commands;
 mod department_commands;
 mod organization_commands;
 mod backup_commands;
+#[allow(dead_code)]
+mod restore_journal;
 mod security;
 use security::{actor, require, SessionState};
 
 const DATABASE_URL: &str = "sqlite:database/documents.db";
 const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
+pub(crate) const MAX_DEPARTMENT_LOGO_SIZE: u64 = 5 * 1024 * 1024;
 
 const STORAGE_CATEGORIES: &[&str] = &[
     "letters",
@@ -47,6 +51,7 @@ pub(crate) fn registered_migrations() -> Vec<Migration> {
         Migration { version: 10, description: "add_security_preferences", sql: include_str!("../migrations/0010_add_security_preferences.sql"), kind: MigrationKind::Up },
         Migration { version: 11, description: "add_departments", sql: include_str!("../migrations/0011_add_departments.sql"), kind: MigrationKind::Up },
         Migration { version: 12, description: "add_department_roles", sql: include_str!("../migrations/0012_add_department_roles.sql"), kind: MigrationKind::Up },
+        Migration { version: 13, description: "add_document_department_ownership", sql: include_str!("../migrations/0013_add_document_department_ownership.sql"), kind: MigrationKind::Up },
     ]
 }
 
@@ -69,6 +74,8 @@ pub struct StoredFile {
     file_size: u64,
     file_hash: String,
     mime_type: String,
+    ocr_text: Option<String>,
+    ocr_status: String,
 }
 
 #[derive(Serialize)]
@@ -285,9 +292,89 @@ pub(crate) fn storage_root(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
+fn safe_storage_component(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 80 || !value.chars().all(|character| character.is_ascii_alphanumeric() || character == '-') {
+        return Err(format!("Invalid {label}."));
+    }
+    Ok(())
+}
+
+pub(crate) fn department_storage_relative_path(department_id: &str, document_type: &str, year: &str, month: &str) -> Result<PathBuf, String> {
+    safe_storage_component(department_id, "department identifier")?;
+    if year.len() != 4 || !year.chars().all(|character| character.is_ascii_digit()) { return Err("Invalid document year.".into()); }
+    if month.len() != 2 || !month.chars().all(|character| character.is_ascii_digit()) { return Err("Invalid document month.".into()); }
+    Ok(PathBuf::from(department_id).join(category_for(document_type)).join(year).join(month))
+}
+
+fn reject_symlink_components(root: &Path, path: &Path) -> Result<(), String> {
+    let relative = path.strip_prefix(root).map_err(|_| "Managed path is outside the storage root.".to_string())?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else { return Err("Managed path contains an invalid component.".into()); };
+        current.push(name);
+        if fs::symlink_metadata(&current).map_err(|_| "Managed path is unavailable.".to_string())?.file_type().is_symlink() {
+            return Err("Symbolic links are not allowed in managed storage.".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_department_storage(app: &AppHandle, department_id: &str) -> Result<PathBuf, String> {
+    safe_storage_component(department_id, "department identifier")?;
+    let root = storage_root(app)?;
+    fs::create_dir_all(&root).map_err(|error| format!("Unable to create managed storage: {error}"))?;
+    let canonical_root = root.canonicalize().map_err(|_| "Managed storage is unavailable.".to_string())?;
+    let department = root.join(department_id);
+    if department.exists() && fs::symlink_metadata(&department).map_err(|_| "Unable to inspect department storage.".to_string())?.file_type().is_symlink() {
+        return Err("Department storage cannot be a symbolic link.".into());
+    }
+    fs::create_dir_all(&department).map_err(|error| format!("Unable to create department storage: {error}"))?;
+    reject_symlink_components(&canonical_root, &department)?;
+    let canonical_department = department.canonicalize().map_err(|_| "Department storage is unavailable.".to_string())?;
+    if !canonical_department.starts_with(&canonical_root) { return Err("Department storage is outside the managed storage root.".into()); }
+    Ok(canonical_department)
+}
+
+pub(crate) fn department_logo_path(app: &AppHandle, department_id: &str, extension: &str) -> Result<PathBuf, String> {
+    let department = ensure_department_storage(app, department_id)?;
+    let extension = extension.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp") { return Err("Unsupported department logo format.".into()); }
+    let path = department.join(format!("logo.{extension}"));
+    if path.exists() && reject_symlink_components(&department, &path).is_err() { return Err("Department logo path is unsafe.".into()); }
+    Ok(path)
+}
+
+pub(crate) fn department_logo_data_url(app: &AppHandle, department_id: &str) -> Result<Option<String>, String> {
+    let department = ensure_department_storage(app, department_id)?;
+    for extension in ["png", "jpg", "jpeg", "webp"] {
+        let path = department.join(format!("logo.{extension}"));
+        if !path.exists() { continue; }
+        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() { return Err("Department logo is not a regular file.".into()); }
+        if metadata.len() > MAX_DEPARTMENT_LOGO_SIZE { return Err("Department logo exceeds the 5 MB size limit.".into()); }
+        let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+        let mime = match extension { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", _ => "image/webp" };
+        return Ok(Some(format!("data:{mime};base64,{}", BASE64.encode(bytes))));
+    }
+    Ok(None)
+}
+
+pub(crate) fn department_storage_directory(app: &AppHandle, department_id: &str, document_type: &str, year: &str, month: &str) -> Result<PathBuf, String> {
+    let department = ensure_department_storage(app, department_id)?;
+    let relative = department_storage_relative_path(department_id, document_type, year, month)?;
+    let directory = department.join(relative.strip_prefix(department_id).map_err(|_| "Invalid department storage path.".to_string())?);
+    fs::create_dir_all(&directory).map_err(|error| format!("Unable to create storage directory: {error}"))?;
+    reject_symlink_components(&department, &directory)?;
+    let canonical = directory.canonicalize().map_err(|_| "Managed storage is unavailable.".to_string())?;
+    if !canonical.starts_with(&department) { return Err("Managed storage path is outside the department directory.".into()); }
+    Ok(canonical)
+}
+
 pub(crate) fn managed_file_path(app: &AppHandle, value: &str) -> Result<PathBuf, String> {
     let root = storage_root(app)?.canonicalize().map_err(|_| "Managed storage is unavailable.".to_string())?;
-    let path = PathBuf::from(value).canonicalize().map_err(|_| "The managed file does not exist.".to_string())?;
+    let raw = PathBuf::from(value);
+    reject_symlink_components(&root, &raw)?;
+    let path = raw.canonicalize().map_err(|_| "The managed file does not exist.".to_string())?;
     if !path.starts_with(&root) || !path.is_file() { return Err("The requested file is outside managed storage.".into()); }
     Ok(path)
 }
@@ -325,15 +412,6 @@ fn inspect_file(source_path: String) -> Result<FileInspection, String> {
 }
 
 #[tauri::command]
-fn extract_document_text(app: AppHandle, state: State<'_, SessionState>, token: String, source_path: String) -> Result<ExtractedText, String> {
-    let connection = security::database_connection(&app)?;
-    let current = actor(&connection, &state, &token)?;
-    require(&current, "view")?;
-    let path = managed_file_path(&app, &source_path)?;
-    extract_text(&path)
-}
-
-#[tauri::command]
 fn store_file(
     app: AppHandle,
     state: State<'_, SessionState>,
@@ -356,44 +434,34 @@ fn store_file(
         .ok_or("File has no extension.")?
         .to_ascii_lowercase();
     let (file_size, file_hash) = hash_file(&source)?;
-    let root = storage_root(&app)?;
-    let directory = root
-        .join(category_for(&document_type))
-        .join(&year)
-        .join(&month);
-    fs::create_dir_all(&directory)
-        .map_err(|error| format!("Unable to create storage directory: {error}"))?;
+    let directory = department_storage_directory(&app, &current.department_id, &document_type, &year, &month)?;
     let stored_file_name = format!("{document_id}.{original_extension}");
     let destination = directory.join(&stored_file_name);
-    if destination.exists() {
+    if destination.exists() || fs::symlink_metadata(&destination).is_ok() {
         return Err("A managed file with this identifier already exists.".into());
     }
     let temporary = destination.with_extension(format!("{original_extension}.part"));
-    fs::copy(&source, &temporary).map_err(|error| format!("Unable to copy file: {error}"))?;
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary).map_err(|error| format!("Unable to prepare managed file: {error}"))?;
+    let mut input = fs::File::open(&source).map_err(|error| format!("Unable to read file: {error}"))?;
+    if let Err(error) = std::io::copy(&mut input, &mut output) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("Unable to copy file: {error}"));
+    }
+    output.sync_all().map_err(|error| { let _ = fs::remove_file(&temporary); format!("Unable to finalize copied file: {error}") })?;
     if let Err(error) = fs::rename(&temporary, &destination) {
         let _ = fs::remove_file(&temporary);
         return Err(format!("Unable to finalize copied file: {error}"));
     }
+    let extracted = extract_text(&destination).unwrap_or(ExtractedText { text: None, status: "failed".into(), available: false, message: Some("Text extraction failed after the file was stored.".into()) });
     Ok(StoredFile {
         stored_file_name,
         file_path: destination.to_string_lossy().into_owned(),
         file_size,
         file_hash,
         mime_type: mime_type.into(),
+        ocr_text: extracted.text,
+        ocr_status: extracted.status,
     })
-}
-
-#[tauri::command]
-fn remove_stored_file(app: AppHandle, state: State<'_, SessionState>, token: String, file_path: String) -> Result<(), String> {
-    let connection = security::database_connection(&app)?;
-    let current = actor(&connection, &state, &token)?;
-    require(&current, "create")?;
-    let path = managed_file_path(&app, &file_path)?;
-    if path.exists() {
-        fs::remove_file(path)
-            .map_err(|error| format!("Unable to clean up copied file: {error}"))?;
-    }
-    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -432,9 +500,13 @@ pub fn run() {
             department_commands::create_department,
             department_commands::update_department,
             department_commands::set_department_active,
+            department_commands::inspect_department_logo,
+            department_commands::upload_department_logo,
+            department_commands::remove_department_logo,
             department_commands::list_department_members,
             department_commands::list_department_users,
             department_commands::set_department_membership,
+            department_commands::document_department_report,
             security::setup_admin,
             security::login,
             security::logout,
@@ -475,9 +547,7 @@ pub fn run() {
             organization_commands::rename_tag,
             organization_commands::delete_tag,
             inspect_file,
-            extract_document_text,
             store_file,
-            remove_stored_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -502,4 +572,29 @@ fn start_suspend_monitor(app: AppHandle) {
             else if pending_signal && line.contains("boolean false") { let _ = app.emit("system-resume", ()); pending_signal = false; }
         }
     });
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::department_storage_relative_path;
+
+    #[test]
+    fn department_storage_preserves_category_year_month_layout() {
+        assert_eq!(
+            department_storage_relative_path("finance", "Invoice", "2026", "03").unwrap().to_string_lossy(),
+            "finance/bills/2026/03"
+        );
+        assert_eq!(
+            department_storage_relative_path("sunday-school", "Meeting notes", "2026", "11").unwrap().to_string_lossy(),
+            "sunday-school/meetings/2026/11"
+        );
+    }
+
+    #[test]
+    fn department_storage_rejects_unsafe_components() {
+        assert!(department_storage_relative_path("../finance", "Other", "2026", "03").is_err());
+        assert!(department_storage_relative_path("finance/other", "Other", "2026", "03").is_err());
+        assert!(department_storage_relative_path("finance", "Other", "2026", "../03").is_err());
+        assert!(department_storage_relative_path("finance", "Other", "26", "03").is_err());
+    }
 }

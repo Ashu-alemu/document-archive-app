@@ -980,6 +980,7 @@ name = "document-archive"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "hex",
  "log",
  "rand 0.8.8",

@@ -18,7 +18,9 @@ import { getSecurityPreferences, lockSession } from './database/authRepository'
 import type { SessionUser } from './types/auth'
 import { DepartmentPortal } from './components/DepartmentPortal'
 import { DepartmentManagement } from './components/DepartmentManagement'
+import { AppearanceControl } from './components/AppearanceControl'
 import type { Department } from './types/department'
+import { useAppearance } from './hooks/useAppearance'
 
 type View = 'dashboard' | 'documents' | 'favorites' | 'add' | 'archived' | 'settings' | 'organization' | 'audit' | 'backup' | 'details' | 'edit'
 const isDesktop = () => '__TAURI_INTERNALS__' in window
@@ -29,6 +31,7 @@ const EMPTY_FILTERS: DocumentSearchFilters = {
 }
 
 function App() {
+  const appearance = useAppearance()
   const [authState, setAuthState] = useState<'loading' | 'portal' | 'setup' | 'login' | 'authenticated' | 'locked'>('loading')
   const [user, setUser] = useState<SessionUser | null>(null)
   const [selectedDepartment, setSelectedDepartment] = useState<Department | null>(null)
@@ -135,10 +138,10 @@ function App() {
   useEffect(() => { void loadDocuments() }, [loadDocuments])
 
   if (authState === 'loading') return <main className="auth-shell"><p>Opening local archive…</p></main>
-  if (authState === 'portal') return <DepartmentPortal onSelect={department => { setSelectedDepartment(department); void hasUsers().then(exists => setAuthState(exists ? 'login' : 'setup')) }} onAdministrator={() => { setSelectedDepartment({ id: 'administration', name: 'Administration', description: '', icon: '⌂', active: 1, sortOrder: 1 }); void hasUsers().then(exists => setAuthState(exists ? 'login' : 'setup')) }} />
+  if (authState === 'portal') return <DepartmentPortal appearanceMode={appearance.mode} onAppearanceChange={appearance.setMode} onSelect={department => { setSelectedDepartment(department); void hasUsers().then(exists => setAuthState(exists ? 'login' : 'setup')) }} onAdministrator={() => { setSelectedDepartment({ id: 'administration', name: 'Administration', description: '', icon: '⌂', active: 1, sortOrder: 1, logoDataUrl: null }); void hasUsers().then(exists => setAuthState(exists ? 'login' : 'setup')) }} />
   if (authState === 'setup') return <SetupScreen onComplete={account => { setUser(account); setAuthState('authenticated') }} />
   if (authState === 'login' && selectedDepartment) return <LoginScreen department={selectedDepartment} onBack={() => { setSelectedDepartment(null); setAuthState('portal') }} onLogin={account => { setUser(account); setAuthState('authenticated') }} />
-  if (authState === 'locked' && lockedUser) return <LockScreen user={lockedUser} onUnlock={account => { setLockedUser(null); setUser(account); setSelectedDepartment({ id: account.departmentId, name: account.departmentName, description: '', icon: '⌂', active: 1, sortOrder: 1 }); setAuthState('authenticated'); setNotice('Archive unlocked successfully.') }} />
+  if (authState === 'locked' && lockedUser) return <LockScreen user={lockedUser} onUnlock={account => { setLockedUser(null); setUser(account); setSelectedDepartment({ id: account.departmentId, name: account.departmentName, description: '', icon: '⌂', active: 1, sortOrder: 1, logoDataUrl: null }); setAuthState('authenticated'); setNotice('Archive unlocked successfully.') }} />
   if (!user) return null
 
   const canAdd = user.permissions.includes('create')
@@ -246,11 +249,11 @@ function App() {
     {canManageUsers && <><button className={`nav-item ${view === 'organization' ? 'active' : ''}`} onClick={() => go('organization')}><span>⌘</span>Categories & tags</button><button className={`nav-item ${view === 'audit' ? 'active' : ''}`} onClick={() => go('audit')}><span>☷</span>Audit logs</button><button className={`nav-item ${view === 'backup' ? 'active' : ''}`} onClick={() => go('backup')}><span>⬡</span>Backup & restore</button></>}
     <button className={`nav-item ${view === 'settings' ? 'active' : ''}`} onClick={() => go('settings')}><span>⚙</span>Security</button>
   </nav><div className="sidebar-footer"><span className="status-dot ready" /><span>{user.displayName} · {user.departmentRoleName}</span><button className="logout-button" onClick={() => { void logout(user.token); setUser(null); setSelectedDepartment(null); setAuthState('portal'); setView('dashboard') }}>Sign out</button></div></aside>
-    <main className="main-content"><header className="topbar"><div><span className="eyebrow">አገልግሎታችንን ቅድስት ሥላሴ ይባርኩልን😇</span><h1>{heading}</h1></div><div className="topbar-actions">{canManageUsers && <NotificationCenter token={user.token} refreshKey={notificationRefreshKey} />}{canAdd && !['add', 'settings', 'organization', 'audit', 'edit'].includes(view) && <button className="button primary" onClick={() => go('add')}>+ Add document</button>}</div></header>{notice && <div className="notice" role="status">✓ {notice}</div>}{error && <div className="form-error" role="alert">{error}</div>}
-      {view === 'add' && <DocumentForm categories={categories.map(({ name }) => name)} tags={tags.map(({ name }) => name)} onCancel={() => go('documents')} onSave={saveNew} />}
+    <main className="main-content"><header className="topbar"><div><span className="eyebrow">አገልግሎታችንን ቅድስት ሥላሴ ይባርኩልን😇</span><h1>{heading}</h1></div><div className="topbar-actions"><AppearanceControl mode={appearance.mode} onChange={appearance.setMode} />{canManageUsers && <NotificationCenter token={user.token} refreshKey={notificationRefreshKey} />}{canAdd && !['add', 'settings', 'organization', 'audit', 'edit'].includes(view) && <button className="button primary" onClick={() => go('add')}>+ Add document</button>}</div></header>{notice && <div className="notice" role="status">✓ {notice}</div>}{error && <div className="form-error" role="alert">{error}</div>}
+      {view === 'add' && <DocumentForm departmentName={selectedDepartment?.name} categories={categories.map(({ name }) => name)} tags={tags.map(({ name }) => name)} onCancel={() => go('documents')} onSave={saveNew} />}
       {view === 'edit' && selected && <DocumentForm initial={selected} categories={categories.map(({ name }) => name)} tags={tags.map(({ name }) => name)} onCancel={() => setView('details')} onSave={saveEdit} />}
       {view === 'details' && selected && <DocumentDetails document={selected} busy={Boolean(actionBusy)} onBack={() => go('documents')} onOpen={() => void open(selected)} onToggleFavorite={() => void toggleFavorite(selected)} onEdit={canUpdate ? () => setView('edit') : undefined} onArchive={canArchive ? () => void archive() : undefined} onDelete={canDelete ? () => void remove() : undefined} />}
-      {view === 'settings' && <><SecurityPreferences token={user.token} />{canManageUsers && <UserManagement token={user.token} currentUserId={user.id} />}{(canManageUsers || user.departmentRole === 'department_manager') && <DepartmentManagement token={user.token} globalRole={user.role} currentUserId={user.id} />}</>}
+      {view === 'settings' && <><SecurityPreferences token={user.token} appearanceMode={appearance.mode} onAppearanceChange={appearance.setMode} />{canManageUsers && <UserManagement token={user.token} currentUserId={user.id} />}{(canManageUsers || user.departmentRole === 'department_manager') && <DepartmentManagement token={user.token} globalRole={user.role} currentUserId={user.id} />}</>}
       {view === 'organization' && canManageUsers && <OrganizationManagement token={user.token} onChanged={() => void refreshAfterOrganizationChange()} />}
       {view === 'audit' && canManageUsers && <AuditLog token={user.token} />}
       {view === 'backup' && canManageUsers && <BackupScreen token={user.token} onRestored={() => { setUser(null); setSelectedDepartment(null); setAuthState('portal'); setView('dashboard') }} />}

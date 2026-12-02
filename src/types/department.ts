@@ -5,4 +5,5 @@ export interface Department {
   icon: string
   active: number
   sortOrder: number
+  logoDataUrl: string | null
 }

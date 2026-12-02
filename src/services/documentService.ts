@@ -4,8 +4,7 @@ import { archiveDocument, deleteDocument, findDocumentByHash, insertDocument, up
 import type { DocumentFormValues, DocumentRecord, SelectedFile } from '../types/document'
 
 interface NativeFileInspection { file_name: string; mime_type: string; file_size: number; file_hash: string }
-interface NativeStoredFile { stored_file_name: string; file_path: string; file_size: number; file_hash: string; mime_type: string }
-interface NativeExtractedText { text: string | null; status: 'completed' | 'skipped' | 'failed'; available: boolean; message: string | null }
+interface NativeStoredFile { stored_file_name: string; file_path: string; file_size: number; file_hash: string; mime_type: string; ocr_text: string | null; ocr_status: 'completed' | 'skipped' | 'failed' }
 
 export async function chooseDocumentFile(): Promise<SelectedFile | null> {
   const selected = await open({ multiple: false, directory: false, filters: [{ name: 'Documents', extensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp', 'doc', 'docx', 'txt'] }] })
@@ -23,27 +22,16 @@ export async function saveDocument(token: string, values: DocumentFormValues, fi
   const month = values.document_date.slice(5, 7)
   const id = `DOC-${year}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`
   const stored = await invoke<NativeStoredFile>('store_file', { token, sourcePath: file.sourcePath, documentId: id, documentType: values.document_type, year, month })
-  let extracted: NativeExtractedText
-  try {
-    extracted = await invoke<NativeExtractedText>('extract_document_text', { token, sourcePath: stored.file_path })
-  } catch (error) {
-    console.error('OCR failed; preserving the archived document:', error)
-    extracted = { text: null, status: 'failed', available: false, message: error instanceof Error ? error.message : String(error) }
-  }
-  if (!extracted.available && extracted.message) console.warn(extracted.message)
   const now = new Date().toISOString()
   const record: DocumentRecord = {
     id, title, document_type: values.document_type, document_date: values.document_date,
     reference_number: values.reference_number.trim() || null, person_or_organization: values.person_or_organization.trim() || null,
-    department: values.department.trim() || null, description: values.description.trim() || null, tags: values.tags.trim() || null,
+    department: values.department.trim() || null, department_id: null, description: values.description.trim() || null, tags: values.tags.trim() || null,
     file_name: file.fileName, stored_file_name: stored.stored_file_name, file_path: stored.file_path,
-    mime_type: stored.mime_type, file_size: stored.file_size, file_hash: stored.file_hash, ocr_text: extracted.text, ocr_status: extracted.status, created_by: null,
+    mime_type: stored.mime_type, file_size: stored.file_size, file_hash: stored.file_hash, ocr_text: stored.ocr_text, ocr_status: stored.ocr_status, created_by: null,
     created_at: now, updated_at: now, status: 'active', is_favorite: false,
   }
-  try { await insertDocument(token, record) } catch (error) {
-    await invoke('remove_stored_file', { token, filePath: stored.file_path }).catch(() => undefined)
-    throw error
-  }
+  await insertDocument(token, record)
   return record
 }
 

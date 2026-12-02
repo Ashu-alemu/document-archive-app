@@ -6,7 +6,9 @@ use crate::{managed_file_path, security::{actor, audit, notify_best_effort, requ
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_like, normalize_tags};
+    use super::{escape_like, normalize_tags, ownership_predicate};
+    use crate::security::Actor;
+    use rusqlite::{params, Connection};
 
     #[test]
     fn normalizes_and_deduplicates_tags() {
@@ -18,12 +20,27 @@ mod tests {
     fn escapes_like_wildcards() {
         assert_eq!(escape_like(r"invoice%_2025\final"), r"invoice\%\_2025\\final");
     }
+
+    #[test]
+    fn ownership_scope_filters_other_and_unmapped_documents_but_admin_sees_all() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute("CREATE TABLE documents (id TEXT, department_id TEXT)", []).unwrap();
+        connection.execute("INSERT INTO documents VALUES ('FIN-1', 'finance'), ('YTH-1', 'youth'), ('OLD-1', NULL)", []).unwrap();
+        let finance = Actor { id: "u1".into(), role: "manager".into(), department_id: "finance".into(), department_role: "department_manager".into() };
+        let query = format!("SELECT id FROM documents d WHERE {} ORDER BY id", ownership_predicate("d", &finance));
+        let ids = connection.prepare(&query).unwrap().query_map(params![finance.department_id], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ids, vec!["FIN-1"]);
+        let admin = Actor { role: "admin".into(), ..finance };
+        let query = format!("SELECT id FROM documents d WHERE {} ORDER BY id", ownership_predicate("d", &admin));
+        let ids = connection.prepare(&query).unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ids, vec!["FIN-1", "OLD-1", "YTH-1"]);
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DocumentRecord {
     pub id: String, pub title: String, pub document_type: String, pub document_date: String,
-    pub reference_number: Option<String>, pub person_or_organization: Option<String>, pub department: Option<String>,
+    pub reference_number: Option<String>, pub person_or_organization: Option<String>, pub department: Option<String>, #[serde(default)] pub department_id: Option<String>,
     pub description: Option<String>, pub tags: Option<String>, pub file_name: String, pub stored_file_name: String,
     pub file_path: String, pub mime_type: Option<String>, pub file_size: Option<i64>, pub file_hash: Option<String>,
     pub ocr_text: Option<String>, pub ocr_status: String, pub created_by: Option<String>, pub created_at: String,
@@ -34,10 +51,12 @@ pub struct DocumentRecord {
 #[serde(rename_all = "camelCase")]
 pub struct DocumentValues { pub title: String, pub document_type: String, pub document_date: String, pub reference_number: Option<String>, pub person_or_organization: Option<String>, pub department: Option<String>, pub description: Option<String>, pub tags: Option<String>, pub status: String }
 
-fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentRecord> { Ok(DocumentRecord { id: row.get(0)?, title: row.get(1)?, document_type: row.get(2)?, document_date: row.get(3)?, reference_number: row.get(4)?, person_or_organization: row.get(5)?, department: row.get(6)?, description: row.get(7)?, tags: row.get(8)?, file_name: row.get(9)?, stored_file_name: row.get(10)?, file_path: row.get(11)?, mime_type: row.get(12)?, file_size: row.get(13)?, file_hash: row.get(14)?, ocr_text: row.get(15)?, ocr_status: row.get(16)?, created_by: row.get(17)?, created_at: row.get(18)?, updated_at: row.get(19)?, status: row.get(20)?, is_favorite: row.get(21)? }) }
-const DOCUMENT_COLUMNS: &str = "id, title, document_type, document_date, reference_number, person_or_organization, department, description, tags, file_name, stored_file_name, file_path, mime_type, file_size, file_hash, ocr_text, ocr_status, created_by, created_at, updated_at, status";
+fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentRecord> { Ok(DocumentRecord { id: row.get(0)?, title: row.get(1)?, document_type: row.get(2)?, document_date: row.get(3)?, reference_number: row.get(4)?, person_or_organization: row.get(5)?, department: row.get(6)?, department_id: row.get(7)?, description: row.get(8)?, tags: row.get(9)?, file_name: row.get(10)?, stored_file_name: row.get(11)?, file_path: row.get(12)?, mime_type: row.get(13)?, file_size: row.get(14)?, file_hash: row.get(15)?, ocr_text: row.get(16)?, ocr_status: row.get(17)?, created_by: row.get(18)?, created_at: row.get(19)?, updated_at: row.get(20)?, status: row.get(21)?, is_favorite: row.get(22)? }) }
+const DOCUMENT_COLUMNS: &str = "id, title, document_type, document_date, reference_number, person_or_organization, department, department_id, description, tags, file_name, stored_file_name, file_path, mime_type, file_size, file_hash, ocr_text, ocr_status, created_by, created_at, updated_at, status";
 fn qualified_columns(alias: &str) -> String { DOCUMENT_COLUMNS.split(", ").map(|column| format!("{alias}.{column}")).collect::<Vec<_>>().join(", ") }
 fn document_with_favorite(alias: &str) -> String { format!("{}, EXISTS (SELECT 1 FROM document_favorites f WHERE f.document_id = {alias}.id AND f.user_id = ?)", qualified_columns(alias)) }
+fn ownership_predicate(alias: &str, current: &crate::security::Actor) -> String { if current.role == "admin" { "1 = 1".into() } else { format!("{alias}.department_id = ?") } }
+fn add_ownership_value(values: &mut Vec<Value>, current: &crate::security::Actor) { if current.role != "admin" { values.push(Value::Text(current.department_id.clone())); } }
 fn escape_like(value: &str) -> String { value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_") }
 fn normalize_tags(tags: Option<String>) -> Option<String> {
     let mut normalized: Vec<String> = Vec::new();
@@ -68,6 +87,8 @@ pub fn find_documents(
     let connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "view")?;
     let mut conditions = Vec::new();
     let mut values = Vec::new();
+    conditions.push(ownership_predicate("d", &current));
+    add_ownership_value(&mut values, &current);
     if status == "active" || status == "archived" {
         conditions.push("d.status = ?".to_string());
         values.push(Value::Text(status));
@@ -134,32 +155,36 @@ pub fn find_documents(
 #[tauri::command]
 pub fn find_recent_documents(app: AppHandle, state: State<'_, SessionState>, token: String, limit: i64) -> Result<Vec<DocumentRecord>, String> {
     let connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "view")?;
-    let query = format!("SELECT {} FROM documents d JOIN recent_documents r ON r.document_id = d.id WHERE r.user_id = ? ORDER BY r.last_opened_at DESC LIMIT ?", document_with_favorite("d"));
+    let scope = ownership_predicate("d", &current);
+    let query = format!("SELECT {} FROM documents d JOIN recent_documents r ON r.document_id = d.id WHERE r.user_id = ? AND {scope} ORDER BY r.last_opened_at DESC LIMIT ?", document_with_favorite("d"));
     let mut statement = connection.prepare(&query).map_err(|error| error.to_string())?;
-    let rows = statement.query_map(params![current.id, current.id, limit.clamp(1, 20)], map_document).map_err(|error| error.to_string())?;
+    let mut recent_values = vec![Value::Text(current.id.clone()), Value::Text(current.id.clone())]; add_ownership_value(&mut recent_values, &current); recent_values.push(Value::Integer(limit.clamp(1, 20)));
+    let rows = statement.query_map(params_from_iter(recent_values.iter()), map_document).map_err(|error| error.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 pub fn find_document_by_id(app: AppHandle, state: State<'_, SessionState>, token: String, id: String) -> Result<Option<DocumentRecord>, String> {
     let connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "view")?;
-    connection.query_row(&format!("SELECT {} FROM documents d WHERE d.id = ?", document_with_favorite("d")), params![current.id, id], map_document).optional().map_err(|error| error.to_string())
+    let scope = ownership_predicate("d", &current); let query = format!("SELECT {} FROM documents d WHERE {scope} AND d.id = ?", document_with_favorite("d")); let mut values = vec![Value::Text(current.id.clone()),]; add_ownership_value(&mut values, &current); values.push(Value::Text(id));
+    connection.query_row(&query, params_from_iter(values.iter()), map_document).optional().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 pub fn find_document_by_hash(app: AppHandle, state: State<'_, SessionState>, token: String, file_hash: String) -> Result<Option<DocumentRecord>, String> {
     let connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "create")?;
-    connection.query_row(&format!("SELECT {} FROM documents d WHERE d.file_hash = ? LIMIT 1", document_with_favorite("d")), params![current.id, file_hash], map_document).optional().map_err(|error| error.to_string())
+    let scope = ownership_predicate("d", &current); let query = format!("SELECT {} FROM documents d WHERE {scope} AND d.file_hash = ? LIMIT 1", document_with_favorite("d")); let mut values = vec![Value::Text(current.id.clone()),]; add_ownership_value(&mut values, &current); values.push(Value::Text(file_hash));
+    connection.query_row(&query, params_from_iter(values.iter()), map_document).optional().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 pub fn insert_document(app: AppHandle, state: State<'_, SessionState>, token: String, mut record: DocumentRecord) -> Result<(), String> {
-    let mut connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "create")?; record.created_by = Some(current.id.clone());
+    let mut connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "create")?; record.created_by = Some(current.id.clone()); record.department_id = Some(current.department_id.clone());
     record.tags = normalize_tags(record.tags);
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     let category_exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE name = ? COLLATE NOCASE)", params![record.document_type], |row| row.get(0)).map_err(|error| error.to_string())?;
     if !category_exists { return Err("Select a category from the managed category list.".into()); }
-    transaction.execute("INSERT INTO documents (id, title, document_type, document_date, reference_number, person_or_organization, department, description, tags, file_name, stored_file_name, file_path, mime_type, file_size, file_hash, ocr_text, ocr_status, created_by, created_at, updated_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![record.id, record.title, record.document_type, record.document_date, record.reference_number, record.person_or_organization, record.department, record.description, record.tags, record.file_name, record.stored_file_name, record.file_path, record.mime_type, record.file_size, record.file_hash, record.ocr_text, record.ocr_status, record.created_by, record.created_at, record.updated_at, record.status]).map_err(|error| error.to_string())?;
+    transaction.execute("INSERT INTO documents (id, title, document_type, document_date, reference_number, person_or_organization, department, department_id, description, tags, file_name, stored_file_name, file_path, mime_type, file_size, file_hash, ocr_text, ocr_status, created_by, created_at, updated_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![record.id, record.title, record.document_type, record.document_date, record.reference_number, record.person_or_organization, record.department, record.department_id, record.description, record.tags, record.file_name, record.stored_file_name, record.file_path, record.mime_type, record.file_size, record.file_hash, record.ocr_text, record.ocr_status, record.created_by, record.created_at, record.updated_at, record.status]).map_err(|error| error.to_string())?;
     sync_tag_catalog(&transaction, record.tags.as_deref())?;
     let details = serde_json::to_string(&json!({"title": record.title})).map_err(|_| "Unable to record document audit.".to_string())?;
     audit(&transaction, Some(&current.id), "document_created", "document", Some(&record.id), Some(&details))?;
@@ -175,9 +200,11 @@ pub fn update_document(app: AppHandle, state: State<'_, SessionState>, token: St
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     let category_exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE name = ? COLLATE NOCASE)", params![values.document_type], |row| row.get(0)).map_err(|error| error.to_string())?;
     if !category_exists { return Err("Select a category from the managed category list.".into()); }
-    let previous: (String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String) = transaction.query_row("SELECT title, document_type, document_date, reference_number, person_or_organization, department, description, tags, status FROM documents WHERE id = ?", params![id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))).map_err(|_| "Unable to find document.".to_string())?;
+    let scope = ownership_predicate("documents", &current); let previous_query = format!("SELECT title, document_type, document_date, reference_number, person_or_organization, department, description, tags, status FROM documents WHERE {scope} AND id = ?"); let mut previous_values = Vec::new(); add_ownership_value(&mut previous_values, &current); previous_values.push(Value::Text(id.clone()));
+    let previous: (String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String) = transaction.query_row(&previous_query, params_from_iter(previous_values.iter()), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))).map_err(|_| "Unable to find document.".to_string())?;
     if previous.8 != values.status { if values.status == "archived" { require(&current, "archive")?; } else if values.status == "active" { require(&current, "restore")?; } else { return Err("Invalid document status.".into()); } }
-    transaction.execute("UPDATE documents SET title = ?, document_type = ?, document_date = ?, reference_number = ?, person_or_organization = ?, department = ?, description = ?, tags = ?, status = ?, updated_at = ? WHERE id = ?", params![values.title, values.document_type, values.document_date, values.reference_number, values.person_or_organization, values.department, values.description, values.tags, values.status, crate::security::timestamp(), id]).map_err(|error| error.to_string())?;
+    let update_query = format!("UPDATE documents SET title = ?, document_type = ?, document_date = ?, reference_number = ?, person_or_organization = ?, department = ?, description = ?, tags = ?, status = ?, updated_at = ? WHERE {scope} AND id = ?"); let mut update_values = vec![Value::Text(values.title.clone()), Value::Text(values.document_type.clone()), Value::Text(values.document_date.clone()), values.reference_number.clone().map_or(Value::Null, Value::Text), values.person_or_organization.clone().map_or(Value::Null, Value::Text), values.department.clone().map_or(Value::Null, Value::Text), values.description.clone().map_or(Value::Null, Value::Text), values.tags.clone().map_or(Value::Null, Value::Text), Value::Text(values.status.clone()), Value::Text(crate::security::timestamp())]; add_ownership_value(&mut update_values, &current); update_values.push(Value::Text(id.clone()));
+    transaction.execute(&update_query, params_from_iter(update_values.iter())).map_err(|error| error.to_string())?;
     sync_tag_catalog(&transaction, values.tags.as_deref())?;
     if previous.8 != values.status {
         let action = if values.status == "archived" { "document_archived" } else { "document_restored" };
@@ -203,17 +230,17 @@ pub fn update_document(app: AppHandle, state: State<'_, SessionState>, token: St
 #[tauri::command]
 pub fn delete_document(app: AppHandle, state: State<'_, SessionState>, token: String, id: String) -> Result<(), String> {
     let connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "delete")?;
-    let path: String = connection.query_row("SELECT file_path FROM documents WHERE id = ?", params![id], |row| row.get(0)).map_err(|error| format!("Unable to find document: {error}"))?;
+    let scope = ownership_predicate("d", &current); let query = format!("SELECT d.file_path FROM documents d WHERE {scope} AND d.id = ?"); let mut values = Vec::new(); add_ownership_value(&mut values, &current); values.push(Value::Text(id.clone())); let path: String = connection.query_row(&query, params_from_iter(values.iter()), |row| row.get(0)).map_err(|_| "Unable to find document.".to_string())?;
     let managed = managed_file_path(&app, &path)?;
     if managed.exists() { std::fs::remove_file(&managed).map_err(|error| format!("Unable to delete archived file: {error}"))?; }
-    connection.execute("DELETE FROM documents WHERE id = ?", params![id]).map_err(|error| error.to_string())?;
+    let delete_query = format!("DELETE FROM documents WHERE {scope} AND id = ?"); let mut delete_values = Vec::new(); add_ownership_value(&mut delete_values, &current); delete_values.push(Value::Text(id.clone())); connection.execute(&delete_query, params_from_iter(delete_values.iter())).map_err(|error| error.to_string())?;
     audit(&connection, Some(&current.id), "document_deleted", "document", Some(&id), None)
 }
 
 #[tauri::command]
 pub fn open_document(app: AppHandle, state: State<'_, SessionState>, token: String, id: String) -> Result<(), String> {
     let connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "open")?;
-    let path: String = connection.query_row("SELECT file_path FROM documents WHERE id = ?", params![id], |row| row.get(0)).map_err(|error| format!("Unable to find document: {error}"))?;
+    let scope = ownership_predicate("d", &current); let query = format!("SELECT d.file_path FROM documents d WHERE {scope} AND d.id = ?"); let mut values = Vec::new(); add_ownership_value(&mut values, &current); values.push(Value::Text(id.clone())); let path: String = connection.query_row(&query, params_from_iter(values.iter()), |row| row.get(0)).map_err(|_| "Unable to find document.".to_string())?;
     let path = managed_file_path(&app, &path)?;
     tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|error| format!("Unable to open archived file: {error}"))?;
     connection.execute("INSERT INTO recent_documents (user_id, document_id, last_opened_at) VALUES (?, ?, ?) ON CONFLICT(user_id, document_id) DO UPDATE SET last_opened_at = excluded.last_opened_at", params![current.id, id, crate::security::timestamp()]).map_err(|error| error.to_string())?;
@@ -225,6 +252,7 @@ pub fn open_document(app: AppHandle, state: State<'_, SessionState>, token: Stri
 #[tauri::command]
 pub fn set_document_favorite(app: AppHandle, state: State<'_, SessionState>, token: String, id: String, favorite: bool) -> Result<(), String> {
     let connection = crate::security::database_connection(&app)?; let current = actor(&connection, &state, &token)?; require(&current, "view")?;
+    let scope = ownership_predicate("d", &current); let query = format!("SELECT EXISTS(SELECT 1 FROM documents d WHERE {scope} AND d.id = ?)"); let mut check_values = Vec::new(); add_ownership_value(&mut check_values, &current); check_values.push(Value::Text(id.clone())); let allowed: bool = connection.query_row(&query, params_from_iter(check_values.iter()), |row| row.get(0)).map_err(|error| error.to_string())?; if !allowed { return Err("Unable to find document.".into()); }
     if favorite {
         connection.execute("INSERT OR IGNORE INTO document_favorites (user_id, document_id, created_at) VALUES (?, ?, ?)", params![current.id, id, crate::security::timestamp()])
     } else {
