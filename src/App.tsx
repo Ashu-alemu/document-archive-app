@@ -156,7 +156,7 @@ function App() {
   const saveNew = async (values: DocumentFormValues, file?: SelectedFile) => {
     if (!file) throw new Error('Select a file before saving.')
     const created = await saveDocument(user.token, values, file)
-    setNotice(`Document saved successfully. ${created.id}`)
+    setNotice(`Document saved successfully. ${created.id}${created.ocr_status === 'failed' && created.ocr_message ? ` OCR: ${created.ocr_message}` : ''}`)
     setNotificationRefreshKey((key) => key + 1)
     setView('documents')
     setPage(0)

@@ -76,6 +76,7 @@ pub struct StoredFile {
     mime_type: String,
     ocr_text: Option<String>,
     ocr_status: String,
+    ocr_message: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -84,6 +85,55 @@ pub struct ExtractedText {
     status: String,
     available: bool,
     message: Option<String>,
+}
+
+const OCR_LANGUAGE: &str = "amh+eng";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OcrToolPaths {
+    tesseract: PathBuf,
+    pdftotext: PathBuf,
+    pdftoppm: PathBuf,
+    tessdata: PathBuf,
+}
+
+impl OcrToolPaths {
+    fn from_resource_dir(resource_dir: &Path) -> Self {
+        let root = resource_dir.join("ocr").join("windows");
+        let executable = |name: &str| {
+            if cfg!(target_os = "windows") { root.join(format!("{name}.exe")) } else { root.join(name) }
+        };
+        Self {
+            tesseract: executable("tesseract"),
+            pdftotext: executable("pdftotext"),
+            pdftoppm: executable("pdftoppm"),
+            tessdata: root.join("tessdata"),
+        }
+    }
+}
+
+fn ocr_tool_paths(app: &AppHandle) -> Result<OcrToolPaths, String> {
+    let resource_dir = app.path().resource_dir().map_err(|error| format!("Unable to locate the application resources: {error}"))?;
+    Ok(OcrToolPaths::from_resource_dir(&resource_dir))
+}
+
+fn require_regular_file(path: &Path, description: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| format!("{description} is missing from the application package. Expected: {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() { return Err(format!("{description} is not a regular file. Expected: {}", path.display())); }
+    Ok(())
+}
+
+fn validate_tesseract(paths: &OcrToolPaths) -> Result<(), String> {
+    require_regular_file(&paths.tesseract, "The application-local Tesseract executable")?;
+    require_regular_file(&paths.tessdata.join("amh.traineddata"), "Amharic Tesseract language data (amh.traineddata)")?;
+    require_regular_file(&paths.tessdata.join("eng.traineddata"), "English Tesseract language data (eng.traineddata)")?;
+    Ok(())
+}
+
+fn validate_poppler(paths: &OcrToolPaths) -> Result<(), String> {
+    require_regular_file(&paths.pdftotext, "The application-local Poppler pdftotext executable")?;
+    require_regular_file(&paths.pdftoppm, "The application-local Poppler pdftoppm executable")?;
+    Ok(())
 }
 
 fn allowed_extension(path: &Path) -> Option<&'static str> {
@@ -135,34 +185,38 @@ fn hash_file(path: &Path) -> Result<(u64, String), String> {
     Ok((size, hex::encode(hasher.finalize())))
 }
 
-fn command_text(command: &str, args: &[&str]) -> Result<String, String> {
+fn command_text(command: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new(command)
         .args(args)
         .output()
-        .map_err(|error| format!("Unable to run {command}: {error}"))?;
+        .map_err(|error| format!("Unable to run {}: {error}", command.display()))?;
     if !output.status.success() {
         let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if details.is_empty() {
-            format!("{command} exited with status {}.", output.status)
+            format!("{} exited with status {}.", command.display(), output.status)
         } else {
-            format!("{command} failed: {details}")
+            format!("{} failed: {details}", command.display())
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn text_pdf(path: &Path) -> Result<String, String> {
+fn text_pdf(paths: &OcrToolPaths, path: &Path) -> Result<String, String> {
+    require_regular_file(&paths.pdftotext, "The application-local Poppler pdftotext executable")?;
     command_text(
-        "pdftotext",
+        &paths.pdftotext,
         &["-enc", "UTF-8", &path.to_string_lossy(), "-"],
     )
 }
 
-fn ocr_image(path: &Path) -> Result<String, String> {
-    command_text("tesseract", &[&path.to_string_lossy(), "stdout"])
+fn ocr_image(paths: &OcrToolPaths, path: &Path) -> Result<String, String> {
+    validate_tesseract(paths)?;
+    command_text(&paths.tesseract, &[&path.to_string_lossy(), "stdout", "-l", OCR_LANGUAGE, "--tessdata-dir", &paths.tessdata.to_string_lossy()])
 }
 
-fn ocr_pdf(path: &Path) -> Result<String, String> {
+fn ocr_pdf(paths: &OcrToolPaths, path: &Path) -> Result<String, String> {
+    validate_poppler(paths)?;
+    validate_tesseract(paths)?;
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| format!("Unable to create OCR workspace: {error}"))?
@@ -173,7 +227,7 @@ fn ocr_pdf(path: &Path) -> Result<String, String> {
     let prefix = directory.join("page");
     let result = (|| {
         command_text(
-            "pdftoppm",
+            &paths.pdftoppm,
             &[
                 "-png",
                 "-r",
@@ -191,7 +245,7 @@ fn ocr_pdf(path: &Path) -> Result<String, String> {
         pages.sort();
         let mut text = String::new();
         for page in pages {
-            let page_text = ocr_image(&page)?;
+            let page_text = ocr_image(paths, &page)?;
             if !page_text.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -205,14 +259,15 @@ fn ocr_pdf(path: &Path) -> Result<String, String> {
     result
 }
 
-fn extract_text(path: &Path) -> Result<ExtractedText, String> {
+fn extract_text(app: &AppHandle, path: &Path) -> Result<ExtractedText, String> {
+    let paths = ocr_tool_paths(app)?;
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     if extension == "pdf" {
-        match text_pdf(path) {
+        match text_pdf(&paths, path) {
             Ok(text) if !text.is_empty() => {
                 return Ok(ExtractedText {
                     text: Some(text),
@@ -222,10 +277,10 @@ fn extract_text(path: &Path) -> Result<ExtractedText, String> {
                 });
             }
             Ok(_) => {}
-            Err(error) if !error.contains("Unable to run pdftotext") => return Err(error),
+            Err(error) if !error.contains("pdftotext executable is missing") => return Err(error),
             Err(_) => {}
         }
-        return match ocr_pdf(path) {
+        return match ocr_pdf(&paths, path) {
             Ok(text) if !text.is_empty() => Ok(ExtractedText {
                 text: Some(text),
                 status: "completed".into(),
@@ -238,20 +293,7 @@ fn extract_text(path: &Path) -> Result<ExtractedText, String> {
                 available: true,
                 message: Some("No text was detected.".into()),
             }),
-            Err(error)
-                if error.contains("Unable to run tesseract")
-                    || error.contains("Unable to run pdftoppm") =>
-            {
-                Ok(ExtractedText {
-                    text: None,
-                    status: "skipped".into(),
-                    available: false,
-                    message: Some(
-                        "OCR tools are not installed; scanned PDF OCR was skipped.".into(),
-                    ),
-                })
-            }
-            Err(error) => Err(error),
+            Err(error) => Ok(ExtractedText { text: None, status: "failed".into(), available: false, message: Some(format!("Scanned PDF OCR could not run: {error}")) }),
         };
     }
     if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
@@ -262,7 +304,7 @@ fn extract_text(path: &Path) -> Result<ExtractedText, String> {
             message: None,
         });
     }
-    match ocr_image(path) {
+    match ocr_image(&paths, path) {
         Ok(text) if !text.is_empty() => Ok(ExtractedText {
             text: Some(text),
             status: "completed".into(),
@@ -275,13 +317,7 @@ fn extract_text(path: &Path) -> Result<ExtractedText, String> {
             available: true,
             message: Some("No text was detected.".into()),
         }),
-        Err(error) if error.contains("Unable to run tesseract") => Ok(ExtractedText {
-            text: None,
-            status: "skipped".into(),
-            available: false,
-            message: Some("Tesseract is not installed; image OCR was skipped.".into()),
-        }),
-        Err(error) => Err(error),
+        Err(error) => Ok(ExtractedText { text: None, status: "failed".into(), available: false, message: Some(format!("Image OCR could not run: {error}")) }),
     }
 }
 
@@ -452,7 +488,7 @@ fn store_file(
         let _ = fs::remove_file(&temporary);
         return Err(format!("Unable to finalize copied file: {error}"));
     }
-    let extracted = extract_text(&destination).unwrap_or(ExtractedText { text: None, status: "failed".into(), available: false, message: Some("Text extraction failed after the file was stored.".into()) });
+    let extracted = extract_text(&app, &destination).unwrap_or(ExtractedText { text: None, status: "failed".into(), available: false, message: Some("Text extraction failed after the file was stored.".into()) });
     Ok(StoredFile {
         stored_file_name,
         file_path: destination.to_string_lossy().into_owned(),
@@ -461,6 +497,7 @@ fn store_file(
         mime_type: mime_type.into(),
         ocr_text: extracted.text,
         ocr_status: extracted.status,
+        ocr_message: extracted.message,
     })
 }
 
@@ -596,5 +633,51 @@ mod storage_tests {
         assert!(department_storage_relative_path("finance/other", "Other", "2026", "03").is_err());
         assert!(department_storage_relative_path("finance", "Other", "2026", "../03").is_err());
         assert!(department_storage_relative_path("finance", "Other", "26", "03").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ocr_tests {
+    use super::{validate_poppler, validate_tesseract, OcrToolPaths, OCR_LANGUAGE};
+    use std::{fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+
+    fn test_directory() -> PathBuf {
+        std::env::temp_dir().join(format!("document-archive-ocr-test-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()))
+    }
+
+    #[test]
+    fn resolves_all_ocr_tools_under_the_application_resource_directory() {
+        let root = PathBuf::from("C:/Program Files/Document Archive/resources");
+        let paths = OcrToolPaths::from_resource_dir(&root);
+        assert_eq!(paths.tessdata, root.join("ocr/windows/tessdata"));
+        assert!(paths.tesseract.starts_with(root.join("ocr/windows")));
+        assert!(paths.pdftotext.starts_with(root.join("ocr/windows")));
+        assert!(paths.pdftoppm.starts_with(root.join("ocr/windows")));
+        assert_eq!(OCR_LANGUAGE, "amh+eng");
+    }
+
+    #[test]
+    fn reports_missing_application_local_ocr_files() {
+        let root = test_directory();
+        let paths = OcrToolPaths::from_resource_dir(&root);
+        let tesseract_error = validate_tesseract(&paths).unwrap_err();
+        assert!(tesseract_error.contains("Tesseract executable"));
+        assert!(tesseract_error.contains("Expected:"));
+        let poppler_error = validate_poppler(&paths).unwrap_err();
+        assert!(poppler_error.contains("pdftotext executable"));
+        assert!(poppler_error.contains("Expected:"));
+    }
+
+    #[test]
+    fn validates_both_languages_and_poppler_tools_when_present() {
+        let root = test_directory();
+        let paths = OcrToolPaths::from_resource_dir(&root);
+        fs::create_dir_all(&paths.tessdata).unwrap();
+        for path in [&paths.tesseract, &paths.pdftotext, &paths.pdftoppm, &paths.tessdata.join("amh.traineddata"), &paths.tessdata.join("eng.traineddata")] {
+            fs::write(path, b"test").unwrap();
+        }
+        assert!(validate_tesseract(&paths).is_ok());
+        assert!(validate_poppler(&paths).is_ok());
+        fs::remove_dir_all(root).unwrap();
     }
 }

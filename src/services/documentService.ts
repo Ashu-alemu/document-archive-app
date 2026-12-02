@@ -4,7 +4,7 @@ import { archiveDocument, deleteDocument, findDocumentByHash, insertDocument, up
 import type { DocumentFormValues, DocumentRecord, SelectedFile } from '../types/document'
 
 interface NativeFileInspection { file_name: string; mime_type: string; file_size: number; file_hash: string }
-interface NativeStoredFile { stored_file_name: string; file_path: string; file_size: number; file_hash: string; mime_type: string; ocr_text: string | null; ocr_status: 'completed' | 'skipped' | 'failed' }
+interface NativeStoredFile { stored_file_name: string; file_path: string; file_size: number; file_hash: string; mime_type: string; ocr_text: string | null; ocr_status: 'completed' | 'skipped' | 'failed'; ocr_message: string | null }
 
 export async function chooseDocumentFile(): Promise<SelectedFile | null> {
   const selected = await open({ multiple: false, directory: false, filters: [{ name: 'Documents', extensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp', 'doc', 'docx', 'txt'] }] })
@@ -28,7 +28,7 @@ export async function saveDocument(token: string, values: DocumentFormValues, fi
     reference_number: values.reference_number.trim() || null, person_or_organization: values.person_or_organization.trim() || null,
     department: values.department.trim() || null, department_id: null, description: values.description.trim() || null, tags: values.tags.trim() || null,
     file_name: file.fileName, stored_file_name: stored.stored_file_name, file_path: stored.file_path,
-    mime_type: stored.mime_type, file_size: stored.file_size, file_hash: stored.file_hash, ocr_text: stored.ocr_text, ocr_status: stored.ocr_status, created_by: null,
+    mime_type: stored.mime_type, file_size: stored.file_size, file_hash: stored.file_hash, ocr_text: stored.ocr_text, ocr_status: stored.ocr_status, ocr_message: stored.ocr_message, created_by: null,
     created_at: now, updated_at: now, status: 'active', is_favorite: false,
   }
   await insertDocument(token, record)

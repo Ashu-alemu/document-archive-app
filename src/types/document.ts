@@ -26,6 +26,7 @@ export interface DocumentRecord {
   file_hash: string | null
   ocr_text: string | null
   ocr_status: OcrStatus
+  ocr_message?: string | null
   created_by: string | null
   created_at: string
   updated_at: string
