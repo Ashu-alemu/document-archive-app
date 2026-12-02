@@ -197,6 +197,7 @@ textarea:focus-visible { outline-color:var(--focus-ring); }
 .file-picker,
 .department-create-form { background:var(--surface-subtle); color:var(--ink); }
 .notification-bell { background:var(--control-bg); color:var(--green); }
+.settings-deferred{padding:0}.settings-deferred summary{padding:18px 20px;cursor:pointer;font-weight:700;color:var(--ink);list-style-position:inside}.settings-deferred[open] summary{border-bottom:1px solid var(--line)}.settings-deferred>.settings-panel{margin:0;padding:0 20px 20px;max-width:none}
 .empty-state { background:var(--surface-subtle); }
 .portal-search { background:var(--control-bg); }
 .portal-search input { color:var(--control-text); }
